@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zip → APK</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--mut:#8b949e;--ac:#2ea043;--bd:#30363d;--er:#f85149}
+@media(prefers-color-scheme:light){:root{--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--mut:#59636e;--bd:#d0d7de}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.7 system-ui,"Segoe UI",Tahoma,sans-serif;padding:16px}
+main{max-width:620px;margin:auto}
+h1{font-size:1.5rem;margin:8px 0}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin:12px 0}
+label{display:block;margin:10px 0 4px;color:var(--mut);font-size:.9rem}
+input[type=text],input[type=password],input[type=file]{width:100%;padding:10px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);font:inherit}
+input[dir=ltr]{direction:ltr;text-align:left}
+button{width:100%;margin-top:14px;padding:12px;border:0;border-radius:8px;background:var(--ac);color:#fff;font:inherit;font-weight:700}
+button:disabled{opacity:.5}
+.row{display:flex;align-items:center;gap:8px;margin-top:10px}
+small,.hint{color:var(--mut);font-size:.85rem}
+#log{white-space:pre-wrap;direction:rtl;font:13px/1.8 ui-monospace,Menlo,monospace;max-height:260px;overflow:auto}
+.er{color:var(--er)}
+a.dl{display:block;text-align:center;margin-top:10px;padding:12px;border-radius:8px;background:var(--ac);color:#fff;text-decoration:none;font-weight:700}
+a{color:#58a6ff}
+</style>
+</head>
+<body>
+<main>
+<h1>📦 تحويل مشروع .zip إلى APK</h1>
+<p class="hint">الصفحة ترفع مشروعك لمستودع GitHub جديد وتبنيه على GitHub Actions المجاني، ثم تعطيك رابط الـ APK. لا يوجد خادم وسيط: التوكن يبقى في متصفحك ويُرسل إلى api.github.com فقط.</p>
+
+<div class="card">
+<label for="zip">ملف المشروع (.zip) — مشروع أندرويد فيه settings.gradle</label>
+<input id="zip" type="file" accept=".zip">
+<label for="tok">GitHub Token (صلاحيتا repo و workflow)</label>
+<input id="tok" type="password" dir="ltr" autocomplete="off" placeholder="ghp_… أو github_pat_…">
+<small>أنشئه من GitHub ← Settings ← Developer settings ← Tokens (classic) ← علّم repo و workflow.</small>
+<label for="rn">اسم المستودع الجديد</label>
+<input id="rn" type="text" dir="ltr" value="">
+<div class="row"><input id="pub" type="checkbox"><label for="pub" style="margin:0">مستودع عام (الافتراضي خاص)</label></div>
+<button id="go">ابدأ التحويل</button>
+</div>
+
+<div class="card" id="box" hidden>
+<div id="log"></div>
+<div id="res"></div>
+</div>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const log = (m, err) => { const l = $('log'); l.innerHTML += (err ? '<span class="er">' + m + '</span>' : m) + '\n'; l.scrollTop = l.scrollHeight; };
+const WF = `name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug --no-daemon
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-\${{ github.run_number }}
+          name: APK build \${{ github.run_number }}
+          files: app/build/outputs/apk/debug/*.apk
+`;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let TOKEN = '';
+async function gh(path, opt = {}) {
+  const r = await fetch('https://api.github.com' + path, {
+    ...opt,
+    headers: { Authorization: 'Bearer ' + TOKEN, Accept: 'application/vnd.github+json', ...(opt.body ? { 'Content-Type': 'application/json' } : {}), ...(opt.headers || {}) },
+    body: opt.body ? JSON.stringify(opt.body) : undefined
+  });
+  if (!r.ok && !opt.raw) {
+    let t = ''; try { t = (await r.json()).message; } catch (e) {}
+    throw new Error(r.status + ' ' + (t || r.statusText));
+  }
+  return opt.raw ? r : r.json();
+}
+const b64 = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+
+$('zip').addEventListener('change', e => {
+  const f = e.target.files[0];
+  if (f && !$('rn').value) $('rn').value = f.name.replace(/\.zip$/i, '').replace(/[^\w.-]+/g, '-').toLowerCase() + '-apk';
+});
+
+$('go').onclick = async () => {
+  const f = $('zip').files[0];
+  TOKEN = $('tok').value.trim();
+  const name = $('rn').value.trim();
+  if (!f || !TOKEN || !name) { alert('اختر الملف واكتب التوكن واسم المستودع'); return; }
+  $('go').disabled = true; $('box').hidden = false; $('log').textContent = ''; $('res').innerHTML = '';
+  try {
+    log('① قراءة الـ zip…');
+    const zip = await JSZip.loadAsync(f);
+    let names = Object.keys(zip.files).filter(n => !zip.files[n].dir && !/(^|\/)(build|\.gradle|\.idea|\.git)\//.test(n) && !/__MACOSX|local\.properties$/.test(n));
+    const set = names.find(n => /(^|\/)settings\.gradle(\.kts)?$/.test(n));
+    if (!set) throw new Error('لا يوجد settings.gradle داخل الـ zip — هل هو مشروع أندرويد؟');
+    const strip = set.replace(/settings\.gradle(\.kts)?$/, '');
+    names = names.filter(n => n.startsWith(strip));
+    const files = [];
+    for (const n of names) files.push({ path: n.slice(strip.length), data: await zip.files[n].async('uint8array') });
+    if (!files.some(x => /^\.github\/workflows\/.+\.ya?ml$/.test(x.path))) {
+      files.push({ path: '.github/workflows/build.yml', data: new TextEncoder().encode(WF) });
+      log('   لا يوجد workflow في المشروع — أضفت واحدًا جاهزًا.');
+    }
+    log('   ' + files.length + ' ملف');
+
+    log('② إنشاء المستودع ' + name + '…');
+    const me = await gh('/user');
+    const repo = await gh('/user/repos', { method: 'POST', body: { name, private: !$('pub').checked, auto_init: true, description: 'APK build via zip2apk' } });
+    const full = repo.full_name, br = repo.default_branch;
+    await sleep(1500);
+
+    log('③ رفع الملفات…');
+    const tree = []; let done = 0, idx = 0;
+    const worker = async () => {
+      while (idx < files.length) {
+        const x = files[idx++];
+        const b = await gh('/repos/' + full + '/git/blobs', { method: 'POST', body: { content: b64(x.data), encoding: 'base64' } });
+        tree.push({ path: x.path, mode: '100644', type: 'blob', sha: b.sha });
+        if (++done % 10 === 0 || done === files.length) log('   ' + done + '/' + files.length);
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    const ref = await gh('/repos/' + full + '/git/ref/heads/' + br);
+    const base = await gh('/repos/' + full + '/git/commits/' + ref.object.sha);
+    const t = await gh('/repos/' + full + '/git/trees', { method: 'POST', body: { base_tree: base.tree.sha, tree } });
+    const c = await gh('/repos/' + full + '/git/commits', { method: 'POST', body: { message: 'Add project', tree: t.sha, parents: [ref.object.sha] } });
+    await gh('/repos/' + full + '/git/refs/heads/' + br, { method: 'PATCH', body: { sha: c.sha } });
+
+    log('④ البناء على GitHub Actions (حوالي 3–6 دقائق)…');
+    let run = null;
+    for (let i = 0; i < 40 && !run; i++) {
+      await sleep(4000);
+      const r = await gh('/repos/' + full + '/actions/runs?head_sha=' + c.sha);
+      run = r.workflow_runs[0] || null;
+    }
+    if (!run) throw new Error('لم يبدأ البناء. تأكد أن التوكن فيه صلاحية workflow، أو شغّل Build APK يدويًا من تبويب Actions: https://github.com/' + full + '/actions');
+    let last = '';
+    while (run.status !== 'completed') {
+      await sleep(8000);
+      run = await gh('/repos/' + full + '/actions/runs/' + run.id);
+      if (run.status !== last) { last = run.status; log('   الحالة: ' + run.status); }
+    }
+    if (run.conclusion !== 'success') {
+      $('res').innerHTML = '<a class="dl" style="background:var(--er)" target="_blank" rel="noopener" href="' + run.html_url + '">فشل البناء — افتح السجل</a>';
+      throw new Error('انتهى البناء بنتيجة: ' + run.conclusion);
+    }
+
+    log('⑤ جلب الـ APK…');
+    let asset = null;
+    for (let i = 0; i < 10 && !asset; i++) {
+      const rel = await gh('/repos/' + full + '/releases');
+      for (const r of rel) { asset = (r.assets || []).find(a => /\.apk$/.test(a.name)); if (asset) break; }
+      if (!asset) await sleep(4000);
+    }
+    if (!asset) throw new Error('البناء نجح لكن لم أجد APK في Releases: https://github.com/' + full + '/releases');
+    log('✅ جاهز: ' + asset.name + ' (' + (asset.size / 1048576).toFixed(1) + ' MB)');
+    $('res').innerHTML = '<a class="dl" id="dlb" href="#">⬇️ تنزيل ' + asset.name + '</a><p class="hint">المستودع: <a target="_blank" rel="noopener" href="https://github.com/' + full + '">' + full + '</a> — لو التنزيل لم يبدأ افتح صفحة <a target="_blank" rel="noopener" href="https://github.com/' + full + '/releases">Releases</a> وأنت مسجّل دخول.</p>';
+    $('dlb').onclick = async ev => {
+      ev.preventDefault();
+      try {
+        const r = await gh('/repos/' + full + '/releases/assets/' + asset.id, { raw: true, headers: { Accept: 'application/octet-stream' } });
+        if (!r.ok) throw new Error(r.status);
+        const u = URL.createObjectURL(await r.blob());
+        const a = document.createElement('a'); a.href = u; a.download = asset.name; a.click();
+      } catch (e) { window.open('https://github.com/' + full + '/releases', '_blank'); }
+    };
+  } catch (e) {
+    log('✖ ' + e.message, true);
+  } finally {
+    $('go').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
